@@ -23,12 +23,14 @@ public class NavidVpnService extends VpnService {
     public static final String ACTION_START = "ir.navid.vpn.START";
     public static final String ACTION_STOP = "ir.navid.vpn.STOP";
     public static volatile boolean running = false;
+    public static volatile boolean connecting = false;
     public static volatile String connectedTitle = null;
     public static volatile String lastError = null;
     public static volatile Runnable stateListener = null;
 
-    private ParcelFileDescriptor tunFd;
-    private SocksBridge bridge;
+    private volatile ParcelFileDescriptor tunFd;
+    private volatile SocksBridge bridge;
+    private volatile int generation = 0;
 
     private static void notifyState() {
         Runnable r = stateListener;
@@ -38,8 +40,11 @@ public class NavidVpnService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            generation++;
+            connecting = false;
             stopTunnel();
             stopSelf();
+            notifyState();
             return START_NOT_STICKY;
         }
         if (intent == null) return START_NOT_STICKY;
@@ -49,35 +54,60 @@ public class NavidVpnService extends VpnService {
         String email = intent.getStringExtra("email");
         String password = intent.getStringExtra("password");
         String title = intent.getStringExtra("title");
-        try {
-            startForeground(1, buildNotification(title));
-            startTunnel(host, port, tls, email, password);
-            running = true;
-            connectedTitle = title;
-            lastError = null;
-        } catch (Exception e) {
-            lastError = "اتصال برقرار نشد: " + e.getMessage();
-            running = false;
-            connectedTitle = null;
-            stopTunnel();
-            stopSelf();
-        }
+        String fbHost = intent.getStringExtra("fallbackHost");
+        int fbPort = intent.getIntExtra("fallbackPort", 0);
+        // startForeground must happen promptly on the main thread; the
+        // network work (bridge.verify() socket connect + DNS) MUST NOT:
+        // Android throws NetworkOnMainThreadException (message == null)
+        // for socket/DNS operations on the main thread, which is exactly
+        // the «اتصال برقرار نشد: null» failure Navid saw in v5.0.
+        startForeground(1, buildNotification(title));
+        final int gen = ++generation;
+        connecting = true;
+        lastError = null;
         notifyState();
+        Thread worker = new Thread(() -> {
+            try {
+                startTunnel(gen, host, port, tls, email, password, fbHost, fbPort);
+                if (gen != generation) { stopTunnel(); return; }
+                running = true;
+                connecting = false;
+                connectedTitle = title;
+                lastError = null;
+            } catch (Exception e) {
+                if (gen != generation) return;
+                lastError = "اتصال برقرار نشد: " + SocksBridge.describe(e);
+                running = false;
+                connecting = false;
+                connectedTitle = null;
+                stopTunnel();
+                stopSelf();
+            }
+            notifyState();
+        }, "vpn-connect");
+        worker.setDaemon(true);
+        worker.start();
         return START_STICKY;
     }
 
-    private void startTunnel(String host, int port, boolean tls, String email, String password)
+    private void startTunnel(int gen, String host, int port, boolean tls, String email,
+                             String password, String fbHost, int fbPort)
             throws Exception {
         stopTunnel();
         bridge = new SocksBridge(host, port, tls, email, password, new SocksBridge.Protector() {
             public boolean protect(Socket s) { return NavidVpnService.this.protect(s); }
             public boolean protect(DatagramSocket s) { return NavidVpnService.this.protect(s); }
         });
+        if (fbHost != null && fbPort > 0
+                && !(fbHost.equals(host) && fbPort == port && !tls))
+            bridge.setFallback(fbHost, fbPort);
         bridge.start();
+        bridge.verify(); // fail loudly instead of Connected-with-no-internet (worker thread!)
+        if (gen != generation) throw new Exception("اتصال لغو شد");
 
         Builder builder = new Builder();
         builder.setSession("Navid VPN");
-        builder.setMtu(1500);
+        builder.setMtu(1400);
         builder.addAddress("198.18.0.1", 32);
         builder.addRoute("0.0.0.0", 0);
         builder.addAddress("fd00::1", 128);
@@ -89,13 +119,14 @@ public class NavidVpnService extends VpnService {
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
         tunFd = builder.establish();
         if (tunFd == null) throw new Exception("مجوز VPN داده نشد");
+        if (gen != generation) throw new Exception("اتصال لغو شد");
 
         File conf = new File(getFilesDir(), "hev.yml");
         try (FileWriter w = new FileWriter(conf)) {
-            w.write("tunnel:\n  mtu: 1500\n  ipv4: 198.18.0.1\n  ipv6: 'fd00::1'\n"
+            w.write("tunnel:\n  mtu: 1400\n  ipv4: 198.18.0.1\n  ipv6: 'fd00::1'\n"
                     + "socks5:\n  port: " + bridge.listenPort + "\n  address: 127.0.0.1\n"
                     + "  udp: 'udp'\n"
-                    + "misc:\n  log-level: warn\n");
+                    + "misc:\n  log-level: warn\n  connect-timeout: 10000\n");
         }
         boolean ok = TProxyService.TProxyStartService(conf.getAbsolutePath(), tunFd.getFd());
         if (!ok) throw new Exception("موتور تونل شروع نشد");
@@ -114,6 +145,8 @@ public class NavidVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
+        generation++;
+        connecting = false;
         stopTunnel();
         notifyState();
         stopSelf();
@@ -121,6 +154,8 @@ public class NavidVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        generation++;
+        connecting = false;
         stopTunnel();
         notifyState();
         super.onDestroy();

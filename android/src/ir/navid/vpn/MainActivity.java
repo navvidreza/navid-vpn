@@ -160,7 +160,10 @@ public class MainActivity extends Activity {
 
     private void refreshStatus() {
         if (statusView == null) return;
-        if (NavidVpnService.running) {
+        if (NavidVpnService.connecting) {
+            statusView.setTextColor(MUTED);
+            statusView.setText("◌ در حال اتصال…");
+        } else if (NavidVpnService.running) {
             statusView.setTextColor(GREEN);
             statusView.setText("● متصل — " + NavidVpnService.connectedTitle);
         } else if (NavidVpnService.lastError != null) {
@@ -375,6 +378,8 @@ public class MainActivity extends Activity {
                 .putExtra("tls", g.useTls())
                 .putExtra("email", email)
                 .putExtra("password", password)
+                .putExtra("fallbackHost", g.host)
+                .putExtra("fallbackPort", g.port)
                 .putExtra("title", g.title());
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);

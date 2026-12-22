@@ -13,7 +13,9 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import javax.net.ssl.SNIHostName;
@@ -37,7 +39,39 @@ public final class SocksBridge {
         public boolean protect(DatagramSocket s) { return true; }
     };
 
+    /** Proxy failure carrying the HTTP status (0 = transport/TLS/DNS failure). */
+    public static final class ProxyException extends IOException {
+        public final int status;
+        public ProxyException(int status, String message) { super(message); this.status = status; }
+        public ProxyException(int status, String message, Throwable cause) {
+            super(message, cause); this.status = status;
+        }
+    }
+
+    /** Diagnostic text for any throwable; never returns "null". */
+    public static String describe(Throwable e) {
+        if (e == null) return "خطای نامشخص";
+        StringBuilder sb = new StringBuilder();
+        Throwable cur = e;
+        int depth = 0;
+        while (cur != null && depth < 4) {
+            if (depth > 0) sb.append(" ← ");
+            sb.append(cur.getClass().getSimpleName());
+            String m = cur.getMessage();
+            if (m != null && !m.trim().isEmpty() && !"null".equals(m.trim()))
+                sb.append(": ").append(m.trim());
+            cur = cur.getCause();
+            depth++;
+        }
+        return sb.toString();
+    }
+
     private final String proxyHost; private final int proxyPort; private final boolean proxyTls;
+    private String fallbackHost; private int fallbackPort;
+    private volatile boolean primaryBad = false;
+    // DoH endpoint (package-private so JVM tests can point it at a fake).
+    static String dohHost = "1.1.1.1"; static int dohPort = 443;
+    static String dohSni = "cloudflare-dns.com"; public static boolean dohTls = true;
     private final String authHeader;
     private final Protector protector;
     private ServerSocket server;
@@ -52,6 +86,9 @@ public final class SocksBridge {
                 (email + ":" + password).getBytes(StandardCharsets.UTF_8));
         this.protector = protector != null ? protector : NO_PROTECT;
     }
+
+    /** Plain-HTTP IP gateway to retry when the TLS domain gateway fails. */
+    public void setFallback(String host, int port) { fallbackHost = host; fallbackPort = port; }
 
     public synchronized void start() throws IOException {
         server = new ServerSocket();
@@ -82,39 +119,165 @@ public final class SocksBridge {
         if (pool != null) pool.shutdownNow();
     }
 
+    private boolean fallbackUsable() {
+        return fallbackHost != null && fallbackPort > 0
+                && !(fallbackHost.equals(proxyHost) && fallbackPort == proxyPort && !proxyTls);
+    }
+
     /** Open a TCP stream to targetHost:targetPort through the upstream proxy. */
     public Socket connectUpstream(String targetHost, int targetPort) throws IOException {
+        return connectUpstream(targetHost, targetPort, 15000);
+    }
+
+    public Socket connectUpstream(String targetHost, int targetPort, int timeoutMs)
+            throws IOException {
+        if (!fallbackUsable())
+            return connectVia(proxyHost, proxyPort, proxyTls, targetHost, targetPort, timeoutMs);
+        // Try the currently preferred gateway first, then the other one.
+        // Only switch preference when the other gateway actually succeeds,
+        // so one transient/probe failure does not poison the primary.
+        IOException firstError;
+        if (!primaryBad) {
+            try { return connectVia(proxyHost, proxyPort, proxyTls, targetHost, targetPort, timeoutMs); }
+            catch (IOException e) { firstError = e; }
+            try {
+                Socket s = connectVia(fallbackHost, fallbackPort, false, targetHost, targetPort, timeoutMs);
+                primaryBad = true;
+                return s;
+            } catch (IOException e2) { throw combine(firstError, e2); }
+        } else {
+            try { return connectVia(fallbackHost, fallbackPort, false, targetHost, targetPort, timeoutMs); }
+            catch (IOException e) { firstError = e; }
+            try {
+                Socket s = connectVia(proxyHost, proxyPort, proxyTls, targetHost, targetPort, timeoutMs);
+                primaryBad = false;
+                return s;
+            } catch (IOException e2) { throw combine(firstError, e2); }
+        }
+    }
+
+    private static ProxyException combine(IOException a, IOException b) {
+        int sa = a instanceof ProxyException ? ((ProxyException) a).status : 0;
+        int sb = b instanceof ProxyException ? ((ProxyException) b).status : 0;
+        int status = (sa == 407 || sb == 407) ? 407 : (sa != 0 ? sa : sb);
+        return new ProxyException(status,
+                "هر دو درگاه ناموفق — درگاه اول: " + describe(a)
+                        + " | درگاه دوم: " + describe(b), b);
+    }
+
+    /**
+     * Verify proxy + auth before claiming Connected. Tries several targets
+     * (hostname first: some proxies reject CONNECT to a bare IP) through
+     * both gateways. A proxy HTTP response proving the gateway+auth were
+     * reached but the probe target failed upstream (502/503/504) does not
+     * block connecting; 407 (auth) / 403 (forbidden) and pure transport
+     * failures do. MUST be called off the Android main thread.
+     */
+    public void verify() throws IOException {
+        String[] targets = {"cloudflare-dns.com", "www.google.com", "1.1.1.1"};
+        List<IOException> failures = new ArrayList<>();
+        for (String t : targets) {
+            try {
+                Socket s = connectUpstream(t, 443, 8000);
+                s.close();
+                return;
+            } catch (IOException e) {
+                failures.add(e);
+                int st = e instanceof ProxyException ? ((ProxyException) e).status : 0;
+                if (st == 407 || st == 403) break; // auth/forbidden: more probes won't help
+            }
+        }
+        String error = verifyError(failures);
+        if (error != null) throw new ProxyException(
+                failures.isEmpty() ? 0
+                        : (failures.get(failures.size() - 1) instanceof ProxyException
+                                ? ((ProxyException) failures.get(failures.size() - 1)).status : 0),
+                error);
+    }
+
+    /**
+     * Pure verdict for verify(): null = do not block (some probe reached the
+     * proxy and only the probe target failed upstream), else Persian error
+     * text with full diagnostics. Unit-testable.
+     */
+    public static String verifyError(List<IOException> failures) {
+        boolean proxyReachedTargetFailed = false;
+        StringBuilder detail = new StringBuilder();
+        for (IOException e : failures) {
+            int st = e instanceof ProxyException ? ((ProxyException) e).status : 0;
+            if (st == 502 || st == 503 || st == 504) proxyReachedTargetFailed = true;
+            if (detail.length() > 0) detail.append(" | ");
+            detail.append(describe(e));
+        }
+        boolean authOrForbidden = false;
+        for (IOException e : failures) {
+            int st = e instanceof ProxyException ? ((ProxyException) e).status : 0;
+            if (st == 407 || st == 403) authOrForbidden = true;
+        }
+        if (proxyReachedTargetFailed && !authOrForbidden) return null;
+        if (authOrForbidden)
+            return "پروکسی احراز هویت را رد کرد (اشتراک یا رمز) — " + detail;
+        return "به سرور پروکسی وصل نشد — " + detail;
+    }
+
+    private Socket connectVia(String gwHost, int gwPort, boolean gwTls,
+                              String targetHost, int targetPort, int timeoutMs)
+            throws IOException {
+        String gw = gwHost + ":" + gwPort + (gwTls ? " (TLS)" : " (plain)");
         Socket raw = new Socket();
         protector.protect(raw);
-        raw.connect(new InetSocketAddress(proxyHost, proxyPort), 15000);
-        raw.setTcpNoDelay(true);
         Socket s = raw;
-        if (proxyTls) {
-            SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
-            SSLSocket tls = (SSLSocket) f.createSocket(raw, proxyHost, proxyPort, true);
-            SSLParameters p = tls.getSSLParameters();
-            try { p.setServerNames(java.util.Collections.singletonList(new SNIHostName(proxyHost))); }
-            catch (Exception ignored) { }
-            p.setEndpointIdentificationAlgorithm("HTTPS");
-            tls.setSSLParameters(p);
-            tls.startHandshake();
-            s = tls;
-        }
-        String target = targetHost.contains(":") && !targetHost.startsWith("[")
-                ? "[" + targetHost + "]" : targetHost;
-        String req = "CONNECT " + target + ":" + targetPort + " HTTP/1.1\r\n"
-                + "Host: " + target + ":" + targetPort + "\r\n"
-                + "Proxy-Authorization: " + authHeader + "\r\n"
-                + "Proxy-Connection: Keep-Alive\r\n\r\n";
-        OutputStream out = s.getOutputStream();
-        out.write(req.getBytes(StandardCharsets.US_ASCII));
-        out.flush();
-        String status = readHeaders(s.getInputStream());
-        if (status == null || !status.contains(" 200")) {
+        try {
+            raw.connect(new InetSocketAddress(gwHost, gwPort), timeoutMs);
+            raw.setTcpNoDelay(true);
+            raw.setSoTimeout(timeoutMs);
+            if (gwTls) {
+                SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                SSLSocket tls = (SSLSocket) f.createSocket(raw, gwHost, gwPort, true);
+                SSLParameters p = tls.getSSLParameters();
+                try { p.setServerNames(java.util.Collections.singletonList(new SNIHostName(gwHost))); }
+                catch (Exception ignored) { }
+                p.setEndpointIdentificationAlgorithm("HTTPS");
+                tls.setSSLParameters(p);
+                tls.startHandshake();
+                s = tls;
+            }
+            String target = targetHost.contains(":") && !targetHost.startsWith("[")
+                    ? "[" + targetHost + "]" : targetHost;
+            String req = "CONNECT " + target + ":" + targetPort + " HTTP/1.1\r\n"
+                    + "Host: " + target + ":" + targetPort + "\r\n"
+                    + "Proxy-Authorization: " + authHeader + "\r\n"
+                    + "Proxy-Connection: Keep-Alive\r\n\r\n";
+            OutputStream out = s.getOutputStream();
+            out.write(req.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            String statusLine = readHeaders(s.getInputStream());
+            int code = parseStatusCode(statusLine);
+            if (code != 200) {
+                throw new ProxyException(code, "CONNECT " + target + ":" + targetPort
+                        + " از درگاه " + gw + " رد شد: "
+                        + (statusLine == null || statusLine.isEmpty()
+                                ? "پروکسی پاسخی نداد (اتصال بسته شد)" : statusLine));
+            }
+            s.setSoTimeout(0);
+            return s;
+        } catch (ProxyException e) {
             try { s.close(); } catch (IOException ignored) { }
-            throw new IOException("proxy CONNECT failed: " + status);
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            try { s.close(); } catch (IOException ignored) { }
+            throw new ProxyException(0, "درگاه " + gw + " ← " + targetHost + ":" + targetPort
+                    + " : " + describe(e), e);
         }
-        return s;
+    }
+
+    public static int parseStatusCode(String statusLine) {
+        if (statusLine == null) return 0;
+        String[] parts = statusLine.trim().split("\\s+");
+        if (parts.length >= 2) {
+            try { return Integer.parseInt(parts[1]); } catch (NumberFormatException ignored) { }
+        }
+        return 0;
     }
 
     /** Read HTTP response headers byte-wise so no tunneled bytes are consumed. */
@@ -154,6 +317,7 @@ public final class SocksBridge {
             int port = in.readUnsignedShort();
             if (v2 != 5 || host == null) { reply(out, 1); client.close(); return; }
             if (cmd == 1) { // CONNECT
+                if (host.contains(":")) { reply(out, 5); client.close(); return; } // IPv6: fail fast, apps fall back to IPv4
                 Socket upstream;
                 try { upstream = connectUpstream(host, port); }
                 catch (IOException e) { reply(out, 5); client.close(); return; }
@@ -230,7 +394,6 @@ public final class SocksBridge {
         watcher.setDaemon(true); watcher.start();
 
         byte[] buf = new byte[4096];
-        Socket dnsTcp = null;
         try {
             while (!udp.isClosed()) {
                 DatagramPacket pkt = new DatagramPacket(buf, buf.length);
@@ -259,39 +422,106 @@ public final class SocksBridge {
                 if (dstPort != 53) continue; // non-DNS UDP cannot go through HTTP proxy
                 int qLen = len - off;
                 try {
-                    if (dnsTcp == null || dnsTcp.isClosed()) {
-                        dnsTcp = connectUpstream(dstHost, 53);
-                        dnsTcp.setSoTimeout(10000);
-                    }
-                    OutputStream dout = dnsTcp.getOutputStream();
-                    dout.write((qLen >> 8) & 0xFF); dout.write(qLen & 0xFF);
-                    dout.write(data, off, qLen); dout.flush();
-                    InputStream din = dnsTcp.getInputStream();
-                    int hi = din.read(), lo = din.read();
-                    if (hi < 0 || lo < 0) throw new IOException("dns eof");
-                    int rLen = (hi << 8) | lo;
-                    byte[] resp = new byte[rLen];
-                    int read = 0;
-                    while (read < rLen) {
-                        int n = din.read(resp, read, rLen - read);
-                        if (n < 0) throw new IOException("dns eof");
-                        read += n;
-                    }
-                    // Wrap: reuse request header (rsv/frag/atyp/addr/port) + response
-                    byte[] outPkt = new byte[off + rLen];
+                    byte[] query = new byte[qLen];
+                    System.arraycopy(data, off, query, 0, qLen);
+                    byte[] resp = dohQuery(query);
+                    byte[] outPkt = new byte[off + resp.length];
                     System.arraycopy(data, 0, outPkt, 0, off);
-                    System.arraycopy(resp, 0, outPkt, off, rLen);
+                    System.arraycopy(resp, 0, outPkt, off, resp.length);
                     udp.send(new DatagramPacket(outPkt, outPkt.length,
                             pkt.getAddress(), pkt.getPort()));
-                } catch (IOException e) {
-                    if (dnsTcp != null) { try { dnsTcp.close(); } catch (IOException ignored) { } dnsTcp = null; }
-                }
+                } catch (IOException ignored) { }
             }
         } catch (IOException ignored) {
         } finally {
-            if (dnsTcp != null) try { dnsTcp.close(); } catch (IOException ignored) { }
             udp.close();
             try { control.close(); } catch (IOException ignored) { }
         }
+    }
+
+    /**
+     * DNS-over-HTTPS through the proxy (CONNECT dohHost:443). HTTP proxies
+     * reject CONNECT to port 53, so DNS-over-TCP to 1.1.1.1:53 blackholes —
+     * the same root cause as the Windows build. DoH on 443 goes through.
+     */
+    byte[] dohQuery(byte[] query) throws IOException {
+        Socket s = connectUpstream(dohHost, dohPort);
+        try {
+            s.setSoTimeout(10000);
+            Socket stream = s;
+            if (dohTls) {
+                SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                SSLSocket tls = (SSLSocket) f.createSocket(s, dohSni, dohPort, true);
+                SSLParameters p = tls.getSSLParameters();
+                try { p.setServerNames(java.util.Collections.singletonList(new SNIHostName(dohSni))); }
+                catch (Exception ignored) { }
+                p.setEndpointIdentificationAlgorithm("HTTPS");
+                tls.setSSLParameters(p);
+                tls.startHandshake();
+                stream = tls;
+            }
+            OutputStream out = stream.getOutputStream();
+            String head = "POST /dns-query HTTP/1.1\r\nHost: " + dohSni + "\r\n"
+                    + "Content-Type: application/dns-message\r\n"
+                    + "Accept: application/dns-message\r\n"
+                    + "Content-Length: " + query.length + "\r\nConnection: close\r\n\r\n";
+            out.write(head.getBytes(StandardCharsets.US_ASCII));
+            out.write(query);
+            out.flush();
+            return readHttpBody(stream.getInputStream());
+        } finally {
+            try { s.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    /** Read an HTTP/1.1 response body (Content-Length or chunked). */
+    public static byte[] readHttpBody(InputStream in) throws IOException {
+        ByteArrayOutputStream headBuf = new ByteArrayOutputStream();
+        int state = 0, b;
+        while ((b = in.read()) != -1) {
+            headBuf.write(b);
+            if (headBuf.size() > 16384) throw new IOException("headers too large");
+            if ((state == 0 || state == 2) && b == '\r') state++;
+            else if ((state == 1 || state == 3) && b == '\n') { state++; if (state == 4) break; }
+            else state = (b == '\r') ? 1 : 0;
+        }
+        String head = headBuf.toString("US-ASCII");
+        if (!head.contains(" 200")) throw new IOException("DoH failed: " + head.split("\r\n")[0]);
+        String lower = head.toLowerCase();
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        if (lower.contains("transfer-encoding: chunked")) {
+            while (true) {
+                String line = readLine(in);
+                int size = Integer.parseInt(line.trim().split(";")[0], 16);
+                if (size == 0) { readLine(in); break; }
+                byte[] chunk = new byte[size];
+                int read = 0;
+                while (read < size) { int n = in.read(chunk, read, size - read); if (n < 0) throw new IOException("eof"); read += n; }
+                body.write(chunk);
+                readLine(in); // trailing CRLF
+            }
+        } else {
+            int len = -1;
+            for (String line : lower.split("\r\n"))
+                if (line.startsWith("content-length:")) len = Integer.parseInt(line.substring(15).trim());
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                body.write(buf, 0, n);
+                if (len >= 0 && body.size() >= len) break;
+            }
+        }
+        if (body.size() == 0) throw new IOException("empty DoH response");
+        return body.toByteArray();
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') break;
+            if (b != '\r') buf.write(b);
+        }
+        return buf.toString("US-ASCII");
     }
 }

@@ -14,7 +14,7 @@ echo "== aapt2 compile/link =="
 "$BT/aapt2" compile --dir res -o "$OUT/apk/res.zip"
 "$BT/aapt2" link -o "$OUT/apk/base.apk" -I "$AJAR" \
   --manifest AndroidManifest.xml --java "$OUT/gen" \
-  --min-sdk-version 26 --target-sdk-version 34 --version-code 4 --version-name 4.0 \
+  --min-sdk-version 26 --target-sdk-version 34 --version-code 6 --version-name 6.0 \
   "$OUT/apk/res.zip"
 
 echo "== javac =="

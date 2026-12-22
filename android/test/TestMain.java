@@ -30,6 +30,40 @@ public class TestMain {
                 Gateway.parseLines("us|United States, Miami|1.1.1.1:3128|m:3128", true), vip);
         check("merge free+vip", merged.size() == 4 && merged.stream().anyMatch(g -> g.isFree));
 
+        // 1b) DoH response parsing (chunked + content-length)
+        byte[] dnsResp = {0x12, 0x34, (byte) 0x81, (byte) 0x80, 0, 1, 0, 0};
+        String chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n";
+        ByteArrayOutputStream cb = new ByteArrayOutputStream();
+        cb.write(chunked.getBytes(StandardCharsets.US_ASCII)); cb.write(dnsResp);
+        cb.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        check("doh chunked parse", Arrays.equals(SocksBridge.readHttpBody(new ByteArrayInputStream(cb.toByteArray())), dnsResp));
+        ByteArrayOutputStream lb = new ByteArrayOutputStream();
+        lb.write("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        lb.write(dnsResp);
+        check("doh content-length parse", Arrays.equals(SocksBridge.readHttpBody(new ByteArrayInputStream(lb.toByteArray())), dnsResp));
+
+        // 1c) Error diagnostics never show "null" (v5.0 NetworkOnMainThread bug)
+        check("describe null-message exception",
+                SocksBridge.describe(new RuntimeException((String) null)).equals("RuntimeException"));
+        check("describe with cause",
+                SocksBridge.describe(new java.io.IOException("outer",
+                        new java.net.ConnectException("refused"))).contains("ConnectException: refused"));
+        check("parse status 407", SocksBridge.parseStatusCode("HTTP/1.1 407 Proxy Authentication Required") == 407);
+        check("parse status null", SocksBridge.parseStatusCode(null) == 0);
+        check("parse status garbage", SocksBridge.parseStatusCode("hello") == 0);
+        // verify verdicts: 502-only = proxy reached, target failed -> do not block
+        check("verify 502 does not block", SocksBridge.verifyError(java.util.Arrays.asList(
+                new SocksBridge.ProxyException(502, "bad gateway"))) == null);
+        check("verify 407 blocks with auth text", SocksBridge.verifyError(java.util.Arrays.asList(
+                new SocksBridge.ProxyException(407, "auth"))) != null
+                && SocksBridge.verifyError(java.util.Arrays.asList(
+                        new SocksBridge.ProxyException(407, "auth"))).contains("احراز هویت"));
+        check("verify transport failure blocks", SocksBridge.verifyError(java.util.Arrays.asList(
+                new SocksBridge.ProxyException(0, "timeout"))) != null);
+        check("verify 502+407 blocks", SocksBridge.verifyError(java.util.Arrays.asList(
+                new SocksBridge.ProxyException(502, "x"),
+                new SocksBridge.ProxyException(407, "y"))) != null);
+
         // 2) Ping against local server + dead port
         ServerSocket ss = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
         long ms = Ping.tcpPing("127.0.0.1", ss.getLocalPort(), 2000);
@@ -60,6 +94,7 @@ public class TestMain {
             } catch (IOException ignored) { }
         }); proxyT.setDaemon(true); proxyT.start();
 
+        SocksBridge.dohTls = false; // fake DoH over plain HTTP through fake proxy
         SocksBridge bridge = new SocksBridge("127.0.0.1", fakeProxy.getLocalPort(), false,
                 "user@example.com", "secret123", SocksBridge.NO_PROTECT);
         bridge.start();
@@ -122,39 +157,53 @@ public class TestMain {
 
     static void handleFakeProxy(Socket s, int echoPort, String[] seen) {
         try {
-            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
-            String line = r.readLine();
-            StringBuilder headers = new StringBuilder(line == null ? "" : line);
-            String h;
-            while ((h = r.readLine()) != null && !h.isEmpty()) headers.append("\n").append(h);
-            if (line != null && line.contains("127.0.0.1:" + echoPort)) seen[0] = headers.toString();
+            InputStream in = s.getInputStream();
+            String head = readHead(in);
+            String line = head.split("\r\n")[0];
+            if (line.contains("127.0.0.1:" + echoPort)) seen[0] = head;
             OutputStream out = s.getOutputStream();
             out.write("HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
             out.flush();
-            if (line != null && line.contains(":53")) {
-                // DNS-over-TCP: read length+query, reply same id with QR bit
-                InputStream in = s.getInputStream();
-                int hi = in.read(), lo = in.read();
-                int len = (hi << 8) | lo;
+            if (line.contains(":443")) {
+                // Fake DoH: read POST head + body, reply chunked DNS response (QR bit set)
+                String post = readHead(in);
+                int len = 0;
+                for (String l : post.toLowerCase().split("\r\n"))
+                    if (l.startsWith("content-length:")) len = Integer.parseInt(l.substring(15).trim());
                 byte[] q = in.readNBytes(len);
                 q[2] = (byte) 0x81; q[3] = (byte) 0x80;
-                out.write((len >> 8) & 0xFF); out.write(len & 0xFF);
-                out.write(q); out.flush();
-                Thread.sleep(500);
+                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                        + "Transfer-Encoding: chunked\r\n\r\n"
+                        + Integer.toHexString(q.length) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                out.write(q);
+                out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                Thread.sleep(300);
             } else {
                 Socket target = new Socket("127.0.0.1", echoPort);
                 Thread t = new Thread(() -> {
                     try {
-                        InputStream in = target.getInputStream(); OutputStream o = s.getOutputStream();
+                        InputStream tin = target.getInputStream(); OutputStream o = s.getOutputStream();
                         byte[] b = new byte[4096]; int n;
-                        while ((n = in.read(b)) != -1) { o.write(b, 0, n); o.flush(); }
+                        while ((n = tin.read(b)) != -1) { o.write(b, 0, n); o.flush(); }
                     } catch (IOException ignored) { }
                 }); t.setDaemon(true); t.start();
-                InputStream in = s.getInputStream(); OutputStream o = target.getOutputStream();
+                OutputStream o = target.getOutputStream();
                 byte[] b = new byte[4096]; int n;
-                // NOTE: BufferedReader may have buffered; test payload is sent after reply, so safe here
                 while ((n = in.read(b)) != -1) { o.write(b, 0, n); o.flush(); }
             }
         } catch (Exception ignored) { }
+    }
+
+    static String readHead(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        int state = 0, b;
+        while ((b = in.read()) != -1) {
+            buf.write(b);
+            if ((state == 0 || state == 2) && b == '\r') state++;
+            else if ((state == 1 || state == 3) && b == '\n') { state++; if (state == 4) break; }
+            else state = (b == '\r') ? 1 : 0;
+        }
+        return buf.toString(StandardCharsets.US_ASCII);
     }
 }
