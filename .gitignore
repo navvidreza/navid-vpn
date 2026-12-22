@@ -1,0 +1,28 @@
+# Dependencies / build output
+node_modules/
+dist/
+dist-electron/
+release/
+build/
+obj/
+libs/
+*.log
+.DS_Store
+
+# Binaries fetched at build time (sing-box, Wintun, installers, APKs)
+windows/desktop/resources/bin/
+*.exe
+*.dll
+*.apk
+*.aab
+
+# Secrets / signing
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.pem
+*.key
+keystore.properties
+local.properties
