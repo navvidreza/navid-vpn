@@ -1,0 +1,42 @@
+appId: com.navid.vpn
+productName: Navid VPN
+copyright: Copyright © 2026 Navid VPN
+directories:
+  output: release
+  buildResources: resources
+files:
+  - dist-electron/**/*
+  - from: ../dist
+    to: app-ui
+    filter:
+      - "**/*"
+  - package.json
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - "**/*"
+afterPack: scripts/afterPack.cjs
+win:
+  icon: resources/icon.ico
+  # Linux cross-build: builder's rcedit/sign step needs 32-bit Wine; the
+  # afterPack hook sets the admin manifest instead. App is unsigned.
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  requestedExecutionLevel: requireAdministrator
+  artifactName: "${productName}-${version}-win-${arch}.${ext}"
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Navid VPN
+portable:
+  artifactName: "${productName}-${version}-portable-win-${arch}.exe"

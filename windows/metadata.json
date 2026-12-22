@@ -1,0 +1,8 @@
+{
+  "name": "Navid VPN",
+  "description": "Navid VPN \u2014 Windows system-wide VPN using My IP Hider servers with server ping test.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

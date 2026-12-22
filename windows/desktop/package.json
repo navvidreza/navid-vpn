@@ -1,0 +1,20 @@
+{
+  "name": "navid-vpn",
+  "version": "4.0.0",
+  "description": "Navid VPN \u2014 Windows system-wide VPN using My IP Hider servers (sing-box Wintun TUN, kill switch, DNS leak protection, server ping test).",
+  "main": "dist-electron/desktop/main.js",
+  "author": "Navid VPN",
+  "license": "Apache-2.0",
+  "scripts": {
+    "build:ts": "tsc -p tsconfig.json",
+    "fetch:core": "node scripts/download-singbox.mjs",
+    "dev": "npm run build:ts && electron .",
+    "build:win": "npm --prefix .. run build && npm run build:ts && electron-builder --win --config electron-builder.yml",
+    "build:win:portable": "npm --prefix .. run build && npm run build:ts && electron-builder --win portable --config electron-builder.yml"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2"
+  }
+}
