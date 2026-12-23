@@ -28,12 +28,19 @@ import javax.net.ssl.SSLSocketFactory;
  * hev-socks5-tunnel sends TUN traffic here; TCP goes via HTTP CONNECT with
  * Basic auth (username=email, password=account password). Domain gateways use
  * TLS to the proxy itself (HTTPS proxy), exactly like the extension.
- * UDP: only DNS (port 53) is relayed, as DNS-over-TCP through the proxy;
- * other UDP is dropped (HTTP proxies cannot carry UDP).
+ * UDP: only DNS (port 53) is relayed, via DoH through the proxy. Other UDP
+ * (QUIC/HTTP3 on 443, games, VoIP) cannot go through an HTTP proxy; instead
+ * of silently dropping it — which makes Chrome hang then fail with
+ * ERR_QUIC_PROTOCOL_ERROR — the bridge injects an ICMP port-unreachable
+ * into the TUN so apps fail fast and fall back to TCP/TLS immediately.
+ * That needs the app's source address, so hev is configured with
+ * socks5.source-address: true (extended SOCKS addr types 0x11/0x44).
  * Pure Java; socket protection (VpnService.protect) is injected.
  */
 public final class SocksBridge {
     public interface Protector { boolean protect(Socket s); boolean protect(DatagramSocket s); }
+    /** Writes one raw IP packet into the TUN (inbound direction). */
+    public interface PacketSink { void write(byte[] packet) throws IOException; }
     public static final Protector NO_PROTECT = new Protector() {
         public boolean protect(Socket s) { return true; }
         public boolean protect(DatagramSocket s) { return true; }
@@ -78,6 +85,11 @@ public final class SocksBridge {
     private ExecutorService pool;
     private volatile boolean running;
     public int listenPort;
+    private volatile PacketSink packetSink;
+    private final java.util.Map<String, Long> lastReject =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    public void setPacketSink(PacketSink sink) { packetSink = sink; }
 
     public SocksBridge(String proxyHost, int proxyPort, boolean proxyTls,
                        String email, String password, Protector protector) {
@@ -350,6 +362,16 @@ public final class SocksBridge {
                 byte[] b = new byte[16]; in.readFully(b);
                 return InetAddress.getByAddress(b).getHostAddress();
             }
+            case 0x11: { // hev source-address: src4+sport, then dst4 (port read by caller)
+                in.readFully(new byte[6]);
+                byte[] b = new byte[4]; in.readFully(b);
+                return InetAddress.getByAddress(b).getHostAddress();
+            }
+            case 0x44: { // hev source-address: src16+sport, then dst16
+                in.readFully(new byte[18]);
+                byte[] b = new byte[16]; in.readFully(b);
+                return InetAddress.getByAddress(b).getHostAddress();
+            }
             default: return null;
         }
     }
@@ -400,34 +422,36 @@ public final class SocksBridge {
                 udp.receive(pkt);
                 byte[] data = pkt.getData();
                 int len = pkt.getLength();
-                if (len < 10) continue;
-                int atyp = data[3] & 0xFF;
-                int off; String dstHost; int dstPort;
-                if (atyp == 1) {
-                    dstHost = (data[4] & 0xFF) + "." + (data[5] & 0xFF) + "."
-                            + (data[6] & 0xFF) + "." + (data[7] & 0xFF);
-                    off = 8;
-                } else if (atyp == 4) {
-                    byte[] b = new byte[16]; System.arraycopy(data, 4, b, 0, 16);
-                    dstHost = InetAddress.getByAddress(b).getHostAddress();
-                    off = 20;
-                } else if (atyp == 3) {
-                    int dl = data[4] & 0xFF;
-                    dstHost = new String(data, 5, dl, StandardCharsets.UTF_8);
-                    off = 5 + dl;
-                } else continue;
-                if (len < off + 2) continue;
-                dstPort = ((data[off] & 0xFF) << 8) | (data[off + 1] & 0xFF);
-                off += 2;
-                if (dstPort != 53) continue; // non-DNS UDP cannot go through HTTP proxy
+                UdpHeader h = parseUdpHeader(data, len);
+                if (h == null) continue;
+                int off = h.headerLen;
+                if (h.dstPort != 53) {
+                    // Only QUIC (443) gets fast-rejected; other UDP drops
+                    // silently exactly as in v6.0.
+                    if (h.dstPort == 443) rejectUdp(h);
+                    continue;
+                }
                 int qLen = len - off;
                 try {
                     byte[] query = new byte[qLen];
                     System.arraycopy(data, off, query, 0, qLen);
-                    byte[] resp = dohQuery(query);
-                    byte[] outPkt = new byte[off + resp.length];
-                    System.arraycopy(data, 0, outPkt, 0, off);
-                    System.arraycopy(resp, 0, outPkt, off, resp.length);
+                    // Force IPv4 + TCP/TLS: AAAA (28) and HTTPS/SVCB (65/64)
+                    // queries get a local empty NOERROR answer. HTTPS records
+                    // advertise h3/QUIC endpoints and AAAA sends apps to IPv6,
+                    // which this HTTP-proxy tunnel cannot carry — YouTube
+                    // (Cronet) hangs on QUIC instead of falling back. With no
+                    // such records it uses A + TCP/TLS through CONNECT.
+                    byte[] resp = filteredDnsResponse(query);
+                    if (resp == null) resp = dohQuery(query);
+                    // CRITICAL (v7.0 regression): do NOT echo the request
+                    // header. With source-address it carries atyp 0x11/0x44,
+                    // which hev's response parser (hev_socks5_addr_into_lwip)
+                    // rejects -> UDP session killed -> DNS dead. Reply with a
+                    // plain SOCKS header (atyp 1/4, DNS server addr) as v6.0.
+                    byte[] hdr = buildUdpResponseHeader(h);
+                    byte[] outPkt = new byte[hdr.length + resp.length];
+                    System.arraycopy(hdr, 0, outPkt, 0, hdr.length);
+                    System.arraycopy(resp, 0, outPkt, hdr.length, resp.length);
                     udp.send(new DatagramPacket(outPkt, outPkt.length,
                             pkt.getAddress(), pkt.getPort()));
                 } catch (IOException ignored) { }
@@ -437,6 +461,192 @@ public final class SocksBridge {
             udp.close();
             try { control.close(); } catch (IOException ignored) { }
         }
+    }
+
+
+    /** Parsed SOCKS5 UDP datagram header (incl. hev source-address types). */
+    public static final class UdpHeader {
+        public byte[] srcIp; public int srcPort;
+        public byte[] dstIp; public int dstPort;
+        public int headerLen;
+    }
+
+    public static UdpHeader parseUdpHeader(byte[] d, int len) {
+        if (len < 10) return null;
+        UdpHeader h = new UdpHeader();
+        int atyp = d[3] & 0xFF;
+        try {
+            switch (atyp) {
+                case 1:
+                    h.dstIp = java.util.Arrays.copyOfRange(d, 4, 8);
+                    h.dstPort = u16(d, 8); h.headerLen = 10; break;
+                case 4:
+                    if (len < 22) return null;
+                    h.dstIp = java.util.Arrays.copyOfRange(d, 4, 20);
+                    h.dstPort = u16(d, 20); h.headerLen = 22; break;
+                case 3: {
+                    int dl = d[4] & 0xFF;
+                    if (len < 5 + dl + 2) return null;
+                    h.dstIp = InetAddress.getByName(
+                            new String(d, 5, dl, StandardCharsets.UTF_8)).getAddress();
+                    h.dstPort = u16(d, 5 + dl); h.headerLen = 7 + dl; break;
+                }
+                case 0x11: // src4 sport dst4 dport
+                    if (len < 16) return null;
+                    h.srcIp = java.util.Arrays.copyOfRange(d, 4, 8);
+                    h.srcPort = u16(d, 8);
+                    h.dstIp = java.util.Arrays.copyOfRange(d, 10, 14);
+                    h.dstPort = u16(d, 14); h.headerLen = 16; break;
+                case 0x44: // src16 sport dst16 dport
+                    if (len < 40) return null;
+                    h.srcIp = java.util.Arrays.copyOfRange(d, 4, 20);
+                    h.srcPort = u16(d, 20);
+                    h.dstIp = java.util.Arrays.copyOfRange(d, 22, 38);
+                    h.dstPort = u16(d, 38); h.headerLen = 40; break;
+                default: return null;
+            }
+        } catch (IOException e) { return null; }
+        return h;
+    }
+
+    /** Plain SOCKS5 UDP response header (atyp 1/4) naming the DNS server. */
+    public static byte[] buildUdpResponseHeader(UdpHeader h) {
+        byte[] ip = h.dstIp != null ? h.dstIp : new byte[]{1, 1, 1, 1};
+        byte[] hdr = new byte[4 + ip.length + 2];
+        hdr[3] = (byte) (ip.length == 16 ? 4 : 1);
+        System.arraycopy(ip, 0, hdr, 4, ip.length);
+        put16(hdr, 4 + ip.length, h.dstPort);
+        return hdr;
+    }
+
+    private static int u16(byte[] d, int off) {
+        return ((d[off] & 0xFF) << 8) | (d[off + 1] & 0xFF);
+    }
+
+    /**
+     * Fail non-DNS UDP fast: inject ICMP port-unreachable into the TUN so
+     * the app's connected UDP socket errors immediately (Chrome then falls
+     * back from QUIC to TCP/TLS instead of ERR_QUIC_PROTOCOL_ERROR).
+     * Rate-limited per flow; without source info (no sink) it just drops.
+     */
+    void rejectUdp(UdpHeader h) {
+        PacketSink sink = packetSink;
+        if (sink == null || h.srcIp == null || h.dstIp == null) return;
+        String key = java.util.Arrays.toString(h.srcIp) + ":" + h.srcPort
+                + ">" + java.util.Arrays.toString(h.dstIp) + ":" + h.dstPort;
+        long now = System.currentTimeMillis();
+        Long last = lastReject.get(key);
+        if (last != null && now - last < 200) return;
+        if (lastReject.size() > 512) lastReject.clear();
+        lastReject.put(key, now);
+        try { sink.write(buildIcmpPortUnreachable(h.srcIp, h.srcPort, h.dstIp, h.dstPort)); }
+        catch (IOException ignored) { }
+    }
+
+    /** ICMP(v6) port-unreachable quoting the original IP+UDP headers. */
+    public static byte[] buildIcmpPortUnreachable(byte[] srcIp, int srcPort,
+                                                  byte[] dstIp, int dstPort) {
+        if (srcIp.length == 4 && dstIp.length == 4) {
+            // outer IP(20) + ICMP(8) + quoted IP(20) + quoted UDP(8) = 56
+            byte[] p = new byte[56];
+            p[0] = 0x45; put16(p, 2, 56); p[8] = 64; p[9] = 1; // ICMP
+            System.arraycopy(dstIp, 0, p, 12, 4);
+            System.arraycopy(srcIp, 0, p, 16, 4);
+            put16(p, 10, checksum(p, 0, 20));
+            p[20] = 3; p[21] = 3; // dest unreachable / port unreachable
+            int q = 28; // quoted original packet
+            p[q] = 0x45; put16(p, q + 2, 28); p[q + 8] = 64; p[q + 9] = 17; // UDP
+            System.arraycopy(srcIp, 0, p, q + 12, 4);
+            System.arraycopy(dstIp, 0, p, q + 16, 4);
+            put16(p, q + 10, checksum(p, q, 20));
+            put16(p, q + 20, srcPort); put16(p, q + 22, dstPort);
+            put16(p, q + 24, 8); // UDP length, checksum 0 (allowed for IPv4)
+            put16(p, 22, checksum(p, 20, 36));
+            return p;
+        }
+        // IPv6: outer(40) + ICMPv6(8) + quoted IPv6(40) + quoted UDP(8) = 96
+        byte[] p = new byte[96];
+        p[0] = 0x60; put16(p, 4, 56); p[6] = 58; p[7] = 64; // ICMPv6
+        System.arraycopy(dstIp, 0, p, 8, 16);
+        System.arraycopy(srcIp, 0, p, 24, 16);
+        p[40] = 1; p[41] = 4; // dest unreachable / port unreachable
+        int q = 48;
+        p[q] = 0x60; put16(p, q + 4, 8); p[q + 6] = 17; p[q + 7] = 64;
+        System.arraycopy(srcIp, 0, p, q + 8, 16);
+        System.arraycopy(dstIp, 0, p, q + 24, 16);
+        put16(p, q + 40, srcPort); put16(p, q + 42, dstPort);
+        put16(p, q + 44, 8);
+        // ICMPv6 checksum over pseudo-header + message
+        byte[] pseudo = new byte[40 + 56];
+        System.arraycopy(dstIp, 0, pseudo, 0, 16);
+        System.arraycopy(srcIp, 0, pseudo, 16, 16);
+        put16(pseudo, 34, 56); pseudo[39] = 58;
+        System.arraycopy(p, 40, pseudo, 40, 56);
+        put16(p, 42, checksum(pseudo, 0, pseudo.length));
+        return p;
+    }
+
+    private static void put16(byte[] p, int off, int v) {
+        p[off] = (byte) (v >> 8); p[off + 1] = (byte) v;
+    }
+
+    public static int checksum(byte[] p, int off, int len) {
+        long sum = 0;
+        for (int i = off; i < off + len - 1; i += 2)
+            sum += ((p[i] & 0xFF) << 8) | (p[i + 1] & 0xFF);
+        if ((len & 1) == 1) sum += (p[off + len - 1] & 0xFF) << 8;
+        while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        return (int) (~sum & 0xFFFF);
+    }
+
+    /**
+     * QTYPE of the first question in a DNS query, or -1 if unparseable.
+     * Wire format: 12-byte header, then QNAME labels (no compression in a
+     * query question), QTYPE, QCLASS.
+     */
+    public static int dnsQtype(byte[] q) {
+        int end = dnsQuestionEnd(q);
+        return end < 0 ? -1 : u16(q, end - 4);
+    }
+
+    /** Offset just past the first question (QNAME+QTYPE+QCLASS), or -1. */
+    public static int dnsQuestionEnd(byte[] q) {
+        if (q == null || q.length < 17) return -1;
+        if (u16(q, 4) < 1) return -1; // QDCOUNT
+        int i = 12;
+        while (true) {
+            if (i >= q.length) return -1;
+            int label = q[i] & 0xFF;
+            if (label == 0) { i++; break; }
+            if ((label & 0xC0) != 0) return -1; // compression not valid here
+            i += 1 + label;
+            if (i > q.length) return -1;
+        }
+        if (i + 4 > q.length) return -1;
+        return i + 4;
+    }
+
+    /**
+     * For AAAA (28) / SVCB (64) / HTTPS (65) queries, synthesize an empty
+     * NOERROR response locally (header + echoed question, zero answers,
+     * EDNS additional dropped) so apps use IPv4 + TCP/TLS. Returns null
+     * for other qtypes / malformed queries (caller does real DoH).
+     */
+    public static byte[] filteredDnsResponse(byte[] q) {
+        int type = dnsQtype(q);
+        if (type != 28 && type != 64 && type != 65) return null;
+        int end = dnsQuestionEnd(q);
+        byte[] r = new byte[end];
+        System.arraycopy(q, 0, r, 0, end);
+        // Flags: QR=1, keep RD from query, RA=1, RCODE=0 (NOERROR).
+        int rd = q[2] & 0x01;
+        r[2] = (byte) (0x80 | rd);
+        r[3] = (byte) 0x80; // RA
+        put16(r, 4, 1);     // QDCOUNT
+        put16(r, 6, 0);     // ANCOUNT
+        put16(r, 8, 0);     // NSCOUNT
+        put16(r, 10, 0);    // ARCOUNT (drops EDNS OPT)
+        return r;
     }
 
     /**

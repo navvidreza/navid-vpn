@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import hev.htproxy.TProxyService;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.net.DatagramSocket;
 import java.net.Socket;
@@ -119,13 +120,20 @@ public class NavidVpnService extends VpnService {
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
         tunFd = builder.establish();
         if (tunFd == null) throw new Exception("مجوز VPN داده نشد");
+        // Let the bridge inject ICMP port-unreachable for non-DNS UDP
+        // (QUIC) so Chrome falls back to TCP instead of erroring.
+        final FileOutputStream tunOut =
+                new FileOutputStream(tunFd.getFileDescriptor());
+        bridge.setPacketSink(packet -> {
+            synchronized (tunOut) { tunOut.write(packet); tunOut.flush(); }
+        });
         if (gen != generation) throw new Exception("اتصال لغو شد");
 
         File conf = new File(getFilesDir(), "hev.yml");
         try (FileWriter w = new FileWriter(conf)) {
             w.write("tunnel:\n  mtu: 1400\n  ipv4: 198.18.0.1\n  ipv6: 'fd00::1'\n"
                     + "socks5:\n  port: " + bridge.listenPort + "\n  address: 127.0.0.1\n"
-                    + "  udp: 'udp'\n"
+                    + "  udp: 'udp'\n  source-address: true\n"
                     + "misc:\n  log-level: warn\n  connect-timeout: 10000\n");
         }
         boolean ok = TProxyService.TProxyStartService(conf.getAbsolutePath(), tunFd.getFd());

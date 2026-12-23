@@ -64,6 +64,70 @@ public class TestMain {
                 new SocksBridge.ProxyException(502, "x"),
                 new SocksBridge.ProxyException(407, "y"))) != null);
 
+
+        // 1d) QUIC fail-fast: hev source-address header parse + ICMP unreachable
+        byte[] udpHdr = {0, 0, 0, 0x11,
+                (byte) 198, 18, 0, 1, (byte) 0xC0, 0x01,          // src 198.18.0.1:49153
+                8, 8, 8, 8, 0x01, (byte) 0xBB,                    // dst 8.8.8.8:443
+                1, 2, 3};
+        SocksBridge.UdpHeader h = SocksBridge.parseUdpHeader(udpHdr, udpHdr.length);
+        check("parse src-addr udp header", h != null && h.srcPort == 49153
+                && h.dstPort == 443 && h.headerLen == 16
+                && h.srcIp[0] == (byte) 198 && h.dstIp[0] == 8);
+        byte[] icmp = SocksBridge.buildIcmpPortUnreachable(h.srcIp, h.srcPort, h.dstIp, h.dstPort);
+        check("icmp v4 type/code", icmp.length == 56 && icmp[20] == 3 && icmp[21] == 3);
+        check("icmp v4 outer src=dst", icmp[12] == 8 && icmp[16] == (byte) 198);
+        check("icmp v4 quoted ports", ((icmp[48] & 0xFF) << 8 | (icmp[49] & 0xFF)) == 49153
+                && ((icmp[50] & 0xFF) << 8 | (icmp[51] & 0xFF)) == 443);
+        check("icmp v4 checksums valid", SocksBridge.checksum(icmp, 0, 20) == 0
+                && SocksBridge.checksum(icmp, 20, 36) == 0
+                && SocksBridge.checksum(icmp, 28, 20) == 0);
+        byte[] src6 = InetAddress.getByName("fd00::1").getAddress();
+        byte[] dst6 = InetAddress.getByName("2001:4860:4860::8888").getAddress();
+        byte[] icmp6 = SocksBridge.buildIcmpPortUnreachable(src6, 50000, dst6, 443);
+        check("icmp v6 type/code", icmp6.length == 96 && icmp6[40] == 1 && icmp6[41] == 4);
+        byte[] pseudo = new byte[96];
+        System.arraycopy(icmp6, 8, pseudo, 0, 32);
+        pseudo[34] = 0; pseudo[35] = 56; pseudo[39] = 58;
+        System.arraycopy(icmp6, 40, pseudo, 40, 56);
+        check("icmp v6 checksum valid", SocksBridge.checksum(pseudo, 0, 96) == 0);
+        check("parse plain udp header", SocksBridge.parseUdpHeader(
+                new byte[]{0,0,0,1,1,1,1,1,0,53,9}, 11).dstPort == 53);
+        check("parse garbage udp header", SocksBridge.parseUdpHeader(new byte[]{1,2}, 2) == null);
+        // v7.0 regression: DNS reply must use plain atyp 1 header, never echo 0x11
+        byte[] dnsReq = {0,0,0,0x11,(byte)198,18,0,1,0x30,0x39,1,1,1,1,0,53,9,9};
+        SocksBridge.UdpHeader dh = SocksBridge.parseUdpHeader(dnsReq, dnsReq.length);
+        byte[] rh = SocksBridge.buildUdpResponseHeader(dh);
+        check("dns reply plain header", rh.length == 10 && rh[3] == 1
+                && rh[4] == 1 && rh[7] == 1 && rh[8] == 0 && rh[9] == 53);
+
+        // DNS filter: AAAA/HTTPS/SVCB -> empty NOERROR, A untouched
+        java.util.function.IntFunction<byte[]> mkQuery = qtype -> {
+            byte[] q = new byte[12 + 13 + 4 + 11]; // hdr + www.youtube.com + type/class + EDNS OPT
+            q[0] = 0x12; q[1] = 0x34; q[2] = 0x01; // RD
+            q[5] = 1; q[11] = 1; // QDCOUNT=1 ARCOUNT=1
+            byte[] name = {3,'w','w','w',7,'y','o','u','t','u','b','e',3,'c','o','m',0};
+            System.arraycopy(name, 0, q, 12, name.length);
+            int t = 12 + name.length;
+            q[t] = (byte) (qtype >> 8); q[t + 1] = (byte) qtype; q[t + 3] = 1;
+            q[t + 4] = 0; q[t + 5] = 0; q[t + 6] = 41; // OPT
+            return q;
+        };
+        check("dns qtype A", SocksBridge.dnsQtype(mkQuery.apply(1)) == 1);
+        check("dns qtype AAAA", SocksBridge.dnsQtype(mkQuery.apply(28)) == 28);
+        check("dns qtype HTTPS", SocksBridge.dnsQtype(mkQuery.apply(65)) == 65);
+        check("dns A not filtered", SocksBridge.filteredDnsResponse(mkQuery.apply(1)) == null);
+        byte[] fr = SocksBridge.filteredDnsResponse(mkQuery.apply(28));
+        check("dns AAAA empty NOERROR", fr != null && fr.length == 12 + 17 + 4
+                && fr[0] == 0x12 && fr[1] == 0x34
+                && (fr[2] & 0x80) != 0 && (fr[2] & 0x01) != 0 // QR + RD kept
+                && (fr[3] & 0x80) != 0 && (fr[3] & 0x0F) == 0 // RA, NOERROR
+                && fr[5] == 1 && fr[7] == 0 && fr[9] == 0 && fr[11] == 0);
+        check("dns HTTPS filtered", SocksBridge.filteredDnsResponse(mkQuery.apply(65)) != null);
+        check("dns SVCB filtered", SocksBridge.filteredDnsResponse(mkQuery.apply(64)) != null);
+        check("dns garbage not filtered", SocksBridge.filteredDnsResponse(new byte[]{1,2,3}) == null
+                && SocksBridge.dnsQtype(new byte[]{1,2,3}) == -1);
+
         // 2) Ping against local server + dead port
         ServerSocket ss = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
         long ms = Ping.tcpPing("127.0.0.1", ss.getLocalPort(), 2000);
